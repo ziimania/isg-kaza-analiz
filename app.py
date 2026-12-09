@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import zipfile
 import os
+import io
 import json
 import re
 import datetime
@@ -23,11 +24,26 @@ if "zip_path" not in st.session_state:
 
 os.makedirs("temp_reports", exist_ok=True)
 
+@st.cache_data(show_spinner=False)
+def load_excel_data(file_bytes):
+    df = pd.read_excel(io.BytesIO(file_bytes))
+    df.columns = df.columns.str.strip().str.upper()
+    df = df.dropna(subset=['ADI SOYADI'])
+    return df
+
 def extract_json(response_text):
-    match = re.search(r'```json\n(.*?)\n```', response_text, re.DOTALL)
-    if match: return json.loads(match.group(1))
-    try: return json.loads(response_text)
-    except: return json.loads(response_text.replace("'", '"'))
+    try:
+        match = re.search(r'```json\n(.*?)\n```', response_text, re.DOTALL)
+        if match: return json.loads(match.group(1))
+        
+        start = response_text.find('{')
+        end = response_text.rfind('}')
+        if start != -1 and end != -1:
+            return json.loads(response_text[start:end+1])
+            
+        return json.loads(response_text.replace("'", '"'))
+    except:
+        raise ValueError("Yapay zeka geçerli bir JSON şablonu üretmedi.")
 
 def normalize_str(s):
     return str(s).replace('İ','I').replace('i','I').replace('ğ','G').replace('Ğ','G') \
@@ -42,7 +58,6 @@ def get_val(row, keywords):
             return val if pd.notna(val) else ""
     return ""
 
-# TARİH VE FİLTRE TEMİZLEYİCİ: .0 ondalıklarını siler, tam sayıya çevirir.
 def clean_number_str(val):
     if pd.isna(val) or val == "":
         return ""
@@ -50,6 +65,11 @@ def clean_number_str(val):
         return str(int(float(val)))
     except:
         return str(val).strip()
+
+def format_date_parts(gun, ay, yil):
+    if not gun:
+        return ""
+    return f"{gun.zfill(2)}.{ay.zfill(2)}.{yil}"
 
 def sanitize_text(text):
     if pd.isna(text): return ""
@@ -128,7 +148,7 @@ MERKEZI_SABLON = "template.xlsx"
 st.title("🛡️ İSG Kök Neden Analizi Otomasyonu")
 
 with st.sidebar:
-    st.header("⚙️ Profil ve Güvenli Giriş")
+    st.header("⚙ Profil ve Güvenli Giriş")
     
     with st.form("profil_form"):
         p_isim = st.text_input("Profil Adınız:", value=st.session_state.profil_adi)
@@ -143,7 +163,6 @@ with st.sidebar:
                 st.session_state.profil_adi = p_isim.strip()
                 st.session_state.api_key = p_api.strip()
                 
-                # Gizli URL Çerezi oluştur (Sayfa yenilense bile veriler URL'den geri çekilir)
                 st.query_params["p"] = p_isim.strip()
                 st.query_params["k"] = p_api.strip()
                 
@@ -166,9 +185,7 @@ else:
         data_file = st.file_uploader("Doldurulmuş Kaza Listesini (Excel / .xlsm) Yükleyin", type=["xlsx", "xlsm"])
         
         if data_file:
-            df = pd.read_excel(data_file)
-            df.columns = df.columns.str.strip().str.upper()
-            df = df.dropna(subset=['ADI SOYADI'])
+            df = load_excel_data(data_file.getvalue())
             
             st.markdown("---")
             st.subheader("🔍 Hızlı Filtreleme Paneli")
@@ -192,9 +209,8 @@ else:
                     
             with col_ay:
                 if ay_col_name:
-                    # Filtre menüsünde .0'ları temizlemek için geçici sütun oluşturuyoruz
                     temp_ay_col = filtered_df[ay_col_name].apply(clean_number_str)
-                    unique_aylar = sorted(temp_ay_col[temp_ay_col != ""].unique())
+                    unique_aylar = sorted(temp_ay_col[temp_ay_col != ""].unique(), key=lambda x: int(x) if x.isdigit() else 99)
                     secilen_aylar = st.multiselect("Kaza Tarihi (Ay)", unique_aylar, default=[])
                     if secilen_aylar:
                         filtered_df = filtered_df[temp_ay_col.isin(secilen_aylar)]
@@ -212,6 +228,13 @@ else:
             
             st.markdown("---")
             st.write(f"### 📋 Analiz Edilecek Kazalar (Filtrelenen: {len(filtered_df)} / Toplam: {len(df)})")
+            
+            def toggle_all_filtered():
+                val = st.session_state.select_all_filtered
+                for f_idx in filtered_df.index:
+                    st.session_state[f"chk_{f_idx}"] = val
+
+            st.checkbox("✅ Listelenenlerin Tümünü Seç", key="select_all_filtered", on_change=toggle_all_filtered)
             
             selected_indices = []
             
@@ -235,6 +258,15 @@ else:
                         zip_filename = f"temp_reports/ISG_Raporlari_{clean_profil}.zip"
                         progress_bar = st.progress(0, text="Analiz başlatılıyor...")
                         
+                        isg_safety_settings = [
+                            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
+                        ]
+
+                        used_filenames = set()
+
                         with zipfile.ZipFile(zip_filename, 'w') as zipf:
                             for i, idx in enumerate(selected_indices):
                                 row = df.loc[idx]
@@ -242,6 +274,9 @@ else:
                                 kaza_turu = str(row.get('KAZA TÜRÜ', ''))
                                 
                                 progress_bar.progress((i) / len(selected_indices), text=f"Analiz ediliyor: {isim} ({i+1}/{len(selected_indices)})")
+                                
+                                tc_raw = get_val(row, ['T.C']) or get_val(row, ['TC']) or get_val(row, ['KİMLİK'])
+                                tc_no = clean_number_str(tc_raw)
                                 
                                 birim = get_val(row, ['BAĞLI', 'DAİRE'])
                                 gorevi = get_val(row, ['GÖREVİ'])
@@ -252,16 +287,15 @@ else:
                                 elif not ise_giris: 
                                     ise_giris = "-"
                                 
-                                # Tarihlerdeki .0 kısımlarını temizleme işlemi
                                 dogum_gun = clean_number_str(get_val(row, ['DOĞUM', 'GÜN']))
                                 dogum_ay = clean_number_str(get_val(row, ['DOĞUM', 'AY']))
                                 dogum_yil = clean_number_str(get_val(row, ['DOĞUM', 'YIL']))
-                                dogum_tarihi = f"{dogum_gun}.{dogum_ay}.{dogum_yil}" if dogum_gun else ""
+                                dogum_tarihi = format_date_parts(dogum_gun, dogum_ay, dogum_yil)
                                 
                                 kaza_gun = clean_number_str(get_val(row, ['KAZA', 'TAR', 'GÜN']))
                                 kaza_ay = clean_number_str(get_val(row, ['KAZA', 'TAR', 'AY']))
                                 kaza_yil = clean_number_str(get_val(row, ['KAZA', 'TAR', 'YIL']))
-                                kaza_tarihi = f"{kaza_gun}.{kaza_ay}.{kaza_yil}" if kaza_gun else ""
+                                kaza_tarihi = format_date_parts(kaza_gun, kaza_ay, kaza_yil)
                                 
                                 rapor_tarihi_str = ""
                                 try:
@@ -279,13 +313,13 @@ else:
                                     rapor_tarihi_str = datetime.datetime.now().strftime("%d.%m.%Y")
                                 
                                 updates = {
-                                    'A7': isim, 'J7': gorevi, 'R7': dogum_tarihi, 'W7': ise_giris,
+                                    'A7': isim, 'F7': tc_no, 'J7': gorevi, 'R7': dogum_tarihi, 'W7': ise_giris,
                                     'AA7': birim, 'AH2': kaza_tarihi, 'AH3': rapor_tarihi_str
                                 }
                                 
                                 prompt = f"""
                                 Sen ÜST DÜZEY bir İş Sağlığı ve Güvenliği (İSG) Uzmanısın ve Kök Neden Analizi konusunda profesyonelsin.
-                                Amacın aşağıdaki kaza verilerini irdeleyerek profesyonel bir rapor oluşturmak.
+                                Amacın aşağıdaki kaza verilerini irdeleyerek profesyonel bir rapor oluşturmak. Yanıtını SADECE geçerli bir JSON formatında ver.
                                 
                                 Kaza Verileri: {row.to_dict()}
                                 Kaza Türü: {kaza_turu}
@@ -325,10 +359,15 @@ else:
                                 Ekipmanı izinsiz kullanmak, KKD kullanımında ihmal, Prosedür ve kuralları takip etmemek, Dikkatsiz çalışma, Yetersiz veya uygunsuz KKD, Tehlikeli çevre koşulları: gazlar, tozlar, Yetersiz talimat olması, Yetersiz prosedür olması, Fiziksel uygunsuzluk, Zihinsel uygunsuzluk, Bilgi eksikliği, İşin gerektirdiği tecrübede eksiklik, Alışkanlıklar, Lider eksikliği, Görev tanımı yapılmaması, İş güvenliği kuralları yetersizliği, Beceri eksikliği, Fiziksel stres, Zihinsel stres, Yetersiz motivasyon, Uygunsuz davranış, Yaptırım yetersizliği, Denetim yetersizliği, Uygun olmayan görevlendirme
                                 """
                                 
-                                max_deneme = 3
+                                # Akıllı Kota Bekleme (Toplu analizlerde atlama yapmaması için)
+                                max_deneme = 5
+                                basarili = False
                                 for deneme in range(max_deneme):
                                     try:
-                                        response = model.generate_content(prompt)
+                                        response = model.generate_content(
+                                            prompt,
+                                            safety_settings=isg_safety_settings
+                                        )
                                         ai_data = extract_json(response.text)
                                         
                                         kutular = ai_data.pop("isaretlenecek_kutular", [])
@@ -345,23 +384,36 @@ else:
                                                 updates[HUCRE_X_HARITASI[sebep]] = "X"
                                                 
                                         updates.update(ai_data)
-                                        out_name = f"temp_reports/{isim.replace(' ', '_')}_Raporu.xlsx"
+                                        
+                                        safe_isim = str(isim).strip().replace(' ', '_')
+                                        tarih_eki = f"_{kaza_tarihi}" if kaza_tarihi else ""
+                                        base_name = f"{safe_isim}{tarih_eki}_Raporu.xlsx"
+                                        if base_name in used_filenames:
+                                            base_name = f"{safe_isim}{tarih_eki}_{i+1}_Raporu.xlsx"
+                                        used_filenames.add(base_name)
+                                        
+                                        out_name = f"temp_reports/{base_name}"
                                         update_excel_template(MERKEZI_SABLON, out_name, updates, kutular)
                                         
-                                        zipf.write(out_name, arcname=os.path.basename(out_name))
+                                        zipf.write(out_name, arcname=base_name)
                                         os.remove(out_name)
                                         
+                                        basarili = True
                                         time.sleep(6) 
                                         break 
                                         
                                     except Exception as e:
                                         hata_msaji = str(e).lower()
                                         if "429" in hata_msaji or "quota" in hata_msaji or "exhausted" in hata_msaji:
-                                            progress_bar.progress((i) / len(selected_indices), text=f"API Limiti doldu, 15sn bekleniyor... ({isim})")
-                                            time.sleep(15)
+                                            bekleme = 35 if deneme == 0 else 60
+                                            progress_bar.progress((i) / len(selected_indices), text=f"API Limiti doldu, {bekleme}sn bekleniyor ({deneme+1}/{max_deneme})... ({isim})")
+                                            time.sleep(bekleme)
                                         else:
-                                            st.error(f"{isim} hatası: {e}")
-                                            break 
+                                            st.error(f"{isim} raporu atlandı (Sistemsel Hata): {e}")
+                                            break
+                                
+                                if not basarili:
+                                    st.warning(f"⚠️ {isim} raporu API kotası nedeniyle oluşturulamadı.")
                             
                             progress_bar.progress(1.0, text="Analiz tamamlandı!")
                             

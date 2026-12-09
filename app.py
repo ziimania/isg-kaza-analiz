@@ -171,7 +171,7 @@ with st.sidebar:
 
     st.markdown("---")
     if os.path.exists(MERKEZI_SABLON):
-        st.success("✅ Merkezi Şablon Sistemde Yüklü")
+        st.success("✅ Şablon Sistemde Yüklü")
     else:
         st.error("⚠️ Merkezi Şablon (template.xlsx) Bulunamadı!")
 
